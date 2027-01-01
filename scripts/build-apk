@@ -1,0 +1,488 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Standalone pure-Java Android APK builder (zero Gradle / Android Studio).
+# Auto-detects backend:
+#   sdk    - Linux/macOS with JDK + Android SDK build-tools (aapt2, javac, d8, zipalign, apksigner)
+#   termux - On-phone Android Termux ART (aapt2, ecj, dx, aapt, zipalign, apksigner-dex.jar)
+
+TERMUX_HOME="${TERMUX_HOME:-/data/data/com.termux/files/home}"
+TERMUX_USR="${TERMUX_USR:-/data/data/com.termux/files/usr}"
+TERMUX_BIN="$TERMUX_USR/bin"
+DALVIKVM="${DALVIKVM:-/apex/com.android.art/bin/dalvikvm}"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  build-apk <project-dir> [options]
+  build-apk --check
+  build-apk --init <dir> [package.name] [AppName]
+
+Options:
+  --out <file.apk>      Output APK path (default: <project-dir>/<dir-name>.apk)
+  --install             Install via ADB; falls back to AgyHelper only if token exists
+  --adb                 Install via ADB only
+  --helper              Install via AgyHelper HTTP /install (optional)
+  --serial <host:port>  ADB device serial (also reads $ADB_SERIAL)
+  --min-sdk <N>         Override minApi passed to d8 (default: from manifest or 26)
+  --mode <sdk|termux>   Force backend instead of auto-detecting
+  --check               Print detected tools, SDK, keystore, and ADB status
+  --init <dir> [pkg] [name]  Scaffold minimal pure-Java Android project
+  -h, --help            Show this help
+
+Environment variables:
+  ANDROID_HOME / ANDROID_SDK_ROOT   Android SDK root (sdk mode)
+  ANDROID_PLATFORM                  Path to android.jar (optional override)
+  JAVA_HOME                         JDK root (sdk mode)
+  APK_KEYSTORE                      Debug keystore path (default: ~/.android/debug.keystore)
+  ADB_SERIAL                        Target ADB serial (e.g. 192.168.1.160:5555)
+  AGY_HELPER_TOKEN                  Optional token for --helper / fallback install
+  AGY_HELPER_URL                    Optional URL (default: http://127.0.0.1:8765/install)
+EOF
+  exit 1
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+detect_adb() {
+  if command -v adb >/dev/null 2>&1; then
+    command -v adb
+  elif [ -x "$HOME/.local/bin/adb" ]; then
+    echo "$HOME/.local/bin/adb"
+  elif [ -x "$HOME/linux-apps/platform-tools/adb" ]; then
+    echo "$HOME/linux-apps/platform-tools/adb"
+  elif [ -x "${ANDROID_HOME:-}/platform-tools/adb" ]; then
+    echo "${ANDROID_HOME}/platform-tools/adb"
+  elif [ -x "$TERMUX_BIN/adb" ]; then
+    echo "$TERMUX_BIN/adb"
+  else
+    echo ""
+  fi
+}
+
+detect_sdk_env() {
+  SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "$SDK_ROOT" ]; then
+    for cand in "$HOME/linux-apps/android-sdk" "$HOME/Android/Sdk" "/opt/android-sdk"; do
+      if [ -d "$cand/build-tools" ] && [ -d "$cand/platforms" ]; then
+        SDK_ROOT="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT" ] || return 1
+
+  # Prefer build-tools 35.0.0+ (34.0.0/d8 has a known NPE on some proto jars)
+  BT_DIR=""
+  if [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+    BT_DIR="$SDK_ROOT/build-tools/35.0.0"
+  else
+    BT_DIR="$(ls -1d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  [ -n "$BT_DIR" ] && [ -x "$BT_DIR/aapt2" ] && [ -x "$BT_DIR/d8" ] && [ -x "$BT_DIR/zipalign" ] && [ -x "$BT_DIR/apksigner" ] || return 1
+
+  if [ -n "${ANDROID_PLATFORM:-}" ] && [ -f "$ANDROID_PLATFORM" ]; then
+    ANDROID_JAR="$ANDROID_PLATFORM"
+  else
+    ANDROID_JAR="$(ls -1 "$SDK_ROOT"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  [ -n "$ANDROID_JAR" ] && [ -f "$ANDROID_JAR" ] || return 1
+
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
+    JAVAC="$JAVA_HOME/bin/javac"
+    JAR_BIN="$JAVA_HOME/bin/jar"
+    KEYTOOL="$JAVA_HOME/bin/keytool"
+  elif command -v javac >/dev/null 2>&1; then
+    JAVAC="$(command -v javac)"
+    JAR_BIN="$(command -v jar || true)"
+    KEYTOOL="$(command -v keytool || true)"
+  elif [ -x "$HOME/linux-apps/jdk17/bin/javac" ]; then
+    export JAVA_HOME="$HOME/linux-apps/jdk17"
+    JAVAC="$JAVA_HOME/bin/javac"
+    JAR_BIN="$JAVA_HOME/bin/jar"
+    KEYTOOL="$JAVA_HOME/bin/keytool"
+  else
+    return 1
+  fi
+  export PATH="$(dirname "$JAVAC"):$PATH"
+
+  KEYSTORE="${APK_KEYSTORE:-$HOME/.android/debug.keystore}"
+  return 0
+}
+
+detect_termux_env() {
+  [ -x "$DALVIKVM" ] || return 1
+  [ -x "$TERMUX_BIN/aapt2" ] || return 1
+  [ -x "$TERMUX_BIN/aapt" ] || return 1
+  [ -x "$TERMUX_BIN/zipalign" ] || return 1
+  [ -f "$TERMUX_USR/share/dex/ecj.jar" ] || return 1
+  [ -f "$TERMUX_USR/share/dex/dx.jar" ] || return 1
+  SDK_ROOT="${ANDROID_HOME:-$TERMUX_HOME/android-sdk}"
+  ANDROID_JAR="${ANDROID_PLATFORM:-$SDK_ROOT/android.jar}"
+  [ -f "$ANDROID_JAR" ] && [ -f "$SDK_ROOT/apksigner-dex.jar" ] || return 1
+  [ -f "$SDK_ROOT/debug.pk8" ] && [ -f "$SDK_ROOT/debug.x509.pem" ] || return 1
+  return 0
+}
+
+select_mode() {
+  local forced="$1"
+  if [ "$forced" = "sdk" ]; then
+    detect_sdk_env || die "SDK mode requested but JDK/Android SDK build-tools not found (set ANDROID_HOME & JAVA_HOME)"
+    MODE="sdk"
+  elif [ "$forced" = "termux" ]; then
+    detect_termux_env || die "Termux mode requested but Termux ART tools/sdk not found in $TERMUX_HOME"
+    MODE="termux"
+  else
+    if detect_sdk_env; then
+      MODE="sdk"
+    elif detect_termux_env; then
+      MODE="termux"
+    else
+      die "No APK toolchain found. Need either JDK + Android SDK (sdk mode) or Termux ART tools (termux mode). Run 'build-apk --check'."
+    fi
+  fi
+}
+
+do_check() {
+  local forced="$1"
+  local adb_bin
+  adb_bin="$(detect_adb)"
+  if select_mode "$forced" 2>/dev/null; then
+    echo "mode: $MODE"
+    echo "sdk: $SDK_ROOT"
+    echo "android.jar: $ANDROID_JAR"
+    if [ "$MODE" = "sdk" ]; then
+      echo "build-tools: $BT_DIR"
+      echo "javac: $JAVAC"
+      echo "keystore: $KEYSTORE ($([ -f "$KEYSTORE" ] && echo exists || echo 'will auto-create'))"
+    else
+      echo "dalvikvm: $DALVIKVM"
+      echo "apksigner-dex: $SDK_ROOT/apksigner-dex.jar"
+      echo "key/cert: $SDK_ROOT/debug.pk8 + debug.x509.pem"
+    fi
+  else
+    echo "mode: MISSING"
+    echo "sdk_mode: $(detect_sdk_env 2>/dev/null && echo ok || echo missing)"
+    echo "termux_mode: $(detect_termux_env 2>/dev/null && echo ok || echo missing)"
+  fi
+  if [ -n "$adb_bin" ]; then
+    echo "adb: $adb_bin"
+    "$adb_bin" devices -l 2>/dev/null | sed 's/^/  /' || true
+  else
+    echo "adb: MISSING"
+  fi
+  local tok_src="${AGY_HELPER_TOKEN:+env}"
+  if [ -z "$tok_src" ] && [ -f "${SDK_ROOT:-$TERMUX_HOME/android-sdk}/agy.token" ]; then
+    tok_src="${SDK_ROOT:-$TERMUX_HOME/android-sdk}/agy.token"
+  fi
+  echo "agy_helper: ${tok_src:-not configured (optional)}"
+}
+
+do_init() {
+  local dir="$1"
+  local pkg="${2:-com.example.hello}"
+  local app_name="${3:-$(basename "$dir")}"
+  local pkg_path="${pkg//./\/}"
+
+  mkdir -p "$dir/src/$pkg_path" "$dir/res/values"
+  if [ ! -f "$dir/AndroidManifest.xml" ]; then
+    cat >"$dir/AndroidManifest.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="$pkg"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application
+        android:label="$app_name"
+        android:theme="@android:style/Theme.Material.Light">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
+  fi
+
+  if [ ! -f "$dir/src/$pkg_path/MainActivity.java" ]; then
+    cat >"$dir/src/$pkg_path/MainActivity.java" <<EOF
+package $pkg;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        TextView tv = new TextView(this);
+        tv.setText("Hello from $app_name");
+        tv.setTextSize(22);
+        tv.setGravity(Gravity.CENTER);
+        setContentView(tv);
+    }
+}
+EOF
+  fi
+
+  echo "INITIALIZED: $dir ($pkg / $app_name)"
+  echo "Next: build-apk \"$dir\" --install"
+}
+
+resolve_adb_serial() {
+  local adb_bin="$1"
+  local requested="$2"
+  if [ -n "$requested" ]; then
+    if [[ "$requested" == *:* ]]; then
+      "$adb_bin" connect "$requested" >/dev/null 2>&1 || true
+    fi
+    "$adb_bin" -s "$requested" get-state >/dev/null 2>&1 && { echo "$requested"; return 0; }
+    return 1
+  fi
+
+  # Single already-connected device?
+  local devs
+  devs="$("$adb_bin" devices | awk 'NR>1 && $2=="device" {print $1}')"
+  local count
+  count="$(printf '%s\n' "$devs" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [ "$count" -eq 1 ]; then
+    echo "$devs"
+    return 0
+  elif [ "$count" -gt 1 ]; then
+    echo "ERROR: Multiple ADB devices connected. Specify --serial <id> or set ADB_SERIAL:" >&2
+    printf '  %s\n' $devs >&2
+    return 2
+  fi
+
+  # Fallback: loopback wireless ADB (on-phone Termux)
+  "$adb_bin" connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+  if "$adb_bin" -s 127.0.0.1:5555 get-state >/dev/null 2>&1; then
+    echo "127.0.0.1:5555"
+    return 0
+  fi
+  return 1
+}
+
+install_adb() {
+  local apk="$1"
+  local serial="$2"
+  local adb_bin
+  adb_bin="$(detect_adb)"
+  [ -n "$adb_bin" ] || { echo "ADB not found in PATH or SDK platform-tools." >&2; return 1; }
+
+  local target
+  if ! target="$(resolve_adb_serial "$adb_bin" "$serial")"; then
+    cat >&2 <<'EOF'
+No authorized ADB device found.
+Setup wireless ADB:
+  1. Connect phone via USB once, enable Developer options + USB debugging
+  2. Run: adb tcpip 5555
+  3. Unplug USB, find phone IP, run: adb connect <phone-ip>:5555
+  4. Retry: build-apk <dir> --adb --serial <phone-ip>:5555
+EOF
+    return 1
+  fi
+  echo "Installing to $target via adb..."
+  "$adb_bin" -s "$target" install -r "$apk"
+}
+
+helper_token() {
+  if [ -n "${AGY_HELPER_TOKEN:-}" ]; then
+    echo "$AGY_HELPER_TOKEN"
+  elif [ -f "$SDK_ROOT/agy.token" ]; then
+    cat "$SDK_ROOT/agy.token" 2>/dev/null || true
+  elif [ -f "$TERMUX_HOME/android-sdk/agy.token" ]; then
+    cat "$TERMUX_HOME/android-sdk/agy.token" 2>/dev/null || true
+  else
+    echo ""
+  fi
+}
+
+install_helper() {
+  local apk="$1"
+  local token
+  token="$(helper_token)"
+  [ -n "$token" ] || { echo "Missing AgyHelper token (set AGY_HELPER_TOKEN or create $SDK_ROOT/agy.token)." >&2; return 1; }
+  local url="${AGY_HELPER_URL:-http://127.0.0.1:8765/install}"
+  local resp
+  resp="$(curl -sS -X POST --data-binary @"$apk" "${url}?token=${token}&name=$(basename "$apk")")"
+  echo "HELPER: $resp"
+  echo "$resp" | grep -q '"ok":true'
+}
+
+# --- Parse args ---
+[ $# -lt 1 ] && usage
+
+ACTION="build"
+PROJ_DIR=""
+OUT_APK=""
+INSTALL_MODE=""
+ADB_SERIAL_ARG="${ADB_SERIAL:-}"
+MIN_SDK_ARG=""
+FORCE_MODE=""
+INIT_PKG=""
+INIT_NAME=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) ACTION="check"; shift ;;
+    --init)
+      ACTION="init"
+      PROJ_DIR="${2:-}"
+      [ -n "$PROJ_DIR" ] || usage
+      shift 2
+      if [ $# -gt 0 ] && [[ "$1" != -* ]]; then INIT_PKG="$1"; shift; fi
+      if [ $# -gt 0 ] && [[ "$1" != -* ]]; then INIT_NAME="$1"; shift; fi
+      ;;
+    --out) OUT_APK="$2"; shift 2 ;;
+    --install) INSTALL_MODE="auto"; shift ;;
+    --adb) INSTALL_MODE="adb"; shift ;;
+    --helper) INSTALL_MODE="helper"; shift ;;
+    --serial) ADB_SERIAL_ARG="$2"; shift 2 ;;
+    --min-sdk) MIN_SDK_ARG="$2"; shift 2 ;;
+    --mode) FORCE_MODE="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    -*) die "Unknown option: $1" ;;
+    *)
+      [ -z "$PROJ_DIR" ] || die "Unexpected argument: $1"
+      PROJ_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ "$ACTION" = "check" ]; then
+  do_check "$FORCE_MODE"
+  exit 0
+fi
+
+if [ "$ACTION" = "init" ]; then
+  do_init "$PROJ_DIR" "$INIT_PKG" "$INIT_NAME"
+  exit 0
+fi
+
+[ -n "$PROJ_DIR" ] || usage
+PROJ_DIR="$(cd "$PROJ_DIR" && pwd)"
+[ -f "$PROJ_DIR/AndroidManifest.xml" ] || die "Missing AndroidManifest.xml in $PROJ_DIR"
+[ -d "$PROJ_DIR/src" ] || die "Missing src/ in $PROJ_DIR"
+
+select_mode "$FORCE_MODE"
+
+APP_NAME="$(basename "$PROJ_DIR")"
+[ -n "$OUT_APK" ] || OUT_APK="$PROJ_DIR/${APP_NAME}.apk"
+OUT_APK="$(mkdir -p "$(dirname "$OUT_APK")" && cd "$(dirname "$OUT_APK")" && pwd)/$(basename "$OUT_APK")"
+
+MIN_SDK="$MIN_SDK_ARG"
+if [ -z "$MIN_SDK" ]; then
+  MIN_SDK="$(grep -oE 'android:minSdkVersion="[0-9]+"' "$PROJ_DIR/AndroidManifest.xml" | head -n 1 | grep -oE '[0-9]+' || true)"
+  [ -n "$MIN_SDK" ] || MIN_SDK="26"
+fi
+
+BUILD="$PROJ_DIR/build"
+rm -rf "$BUILD"
+mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex"
+
+# 1. Resources + Manifest -> base.apk + R.java
+AAPT2_BIN="$([ "$MODE" = "sdk" ] && echo "$BT_DIR/aapt2" || echo "$TERMUX_BIN/aapt2")"
+LINK_ARGS=(-o "$BUILD/base.apk" --manifest "$PROJ_DIR/AndroidManifest.xml" -I "$ANDROID_JAR" --java "$BUILD/gen")
+if [ -d "$PROJ_DIR/assets" ]; then
+  LINK_ARGS+=(-A "$PROJ_DIR/assets")
+fi
+if [ -d "$PROJ_DIR/res" ] && [ -n "$(find "$PROJ_DIR/res" -type f -print -quit 2>/dev/null)" ]; then
+  "$AAPT2_BIN" compile --dir "$PROJ_DIR/res" -o "$BUILD/res.zip"
+  LINK_ARGS+=("$BUILD/res.zip")
+fi
+"$AAPT2_BIN" link "${LINK_ARGS[@]}"
+
+# 2. Collect Java sources + optional libs/*.jar
+JAVA_FILES=()
+while IFS= read -r -d "" f; do JAVA_FILES+=("$f"); done < <(find "$PROJ_DIR/src" "$BUILD/gen" -name "*.java" -print0 2>/dev/null)
+[ ${#JAVA_FILES[@]} -gt 0 ] || die "No .java files found"
+
+CP="$ANDROID_JAR"
+LIB_JARS=()
+if [ -d "$PROJ_DIR/libs" ]; then
+  while IFS= read -r -d "" j; do
+    LIB_JARS+=("$j")
+    CP="$CP:$j"
+  done < <(find "$PROJ_DIR/libs" -maxdepth 1 -name "*.jar" -print0 2>/dev/null)
+fi
+
+# 3-5. Compile, Dex, Package, Align, Sign, Verify
+if [ "$MODE" = "sdk" ]; then
+  "$JAVAC" -source 8 -target 8 -Xlint:-options -bootclasspath "$ANDROID_JAR" -cp "$CP" \
+    -d "$BUILD/classes" "${JAVA_FILES[@]}"
+
+  CLASS_FILES=()
+  while IFS= read -r -d "" c; do CLASS_FILES+=("$c"); done < <(find "$BUILD/classes" -name "*.class" -print0 2>/dev/null)
+  [ ${#CLASS_FILES[@]} -gt 0 ] || die "No .class files produced"
+
+  "$BT_DIR/d8" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$BUILD/dex" \
+    "${CLASS_FILES[@]}" "${LIB_JARS[@]}"
+
+  cp "$BUILD/base.apk" "$BUILD/unaligned.apk"
+  if [ -n "$JAR_BIN" ]; then
+    (cd "$BUILD/dex" && "$JAR_BIN" uf "$BUILD/unaligned.apk" classes*.dex)
+  elif command -v zip >/dev/null 2>&1; then
+    (cd "$BUILD/dex" && zip -q "$BUILD/unaligned.apk" classes*.dex)
+  else
+    die "Need 'jar' or 'zip' to add classes.dex to APK"
+  fi
+
+  "$BT_DIR/zipalign" -f 4 "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
+
+  if [ ! -f "$KEYSTORE" ]; then
+    [ -n "$KEYTOOL" ] || die "Keystore missing ($KEYSTORE) and keytool not found"
+    mkdir -p "$(dirname "$KEYSTORE")"
+    "$KEYTOOL" -genkeypair -v -keystore "$KEYSTORE" -storepass android \
+      -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+      -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+  fi
+
+  "$BT_DIR/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+    --out "$OUT_APK" "$BUILD/aligned.apk"
+  "$BT_DIR/apksigner" verify "$OUT_APK"
+else
+  "$DALVIKVM" -Xmx256m -Xcompiler-option --compiler-filter=speed \
+    -cp "$TERMUX_USR/share/dex/ecj.jar" \
+    org.eclipse.jdt.internal.compiler.batch.Main \
+    -proc:none -7 -nowarn -bootclasspath "$ANDROID_JAR" -cp "$CP" \
+    -d "$BUILD/classes" "${JAVA_FILES[@]}"
+
+  "$DALVIKVM" -Xmx256m -Xcompiler-option --compiler-filter=speed \
+    -cp "$TERMUX_USR/share/dex/dx.jar" \
+    dx.dx.command.Main --dex --output="$BUILD/dex/classes.dex" \
+    "$BUILD/classes" "${LIB_JARS[@]}"
+
+  cp "$BUILD/base.apk" "$BUILD/unaligned.apk"
+  (cd "$BUILD/dex" && "$TERMUX_BIN/aapt" add "$BUILD/unaligned.apk" classes.dex >/dev/null)
+  "$TERMUX_BIN/zipalign" -f 4 "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
+  "$DALVIKVM" -cp "$SDK_ROOT/apksigner-dex.jar" com.android.apksigner.ApkSignerTool sign \
+    --key "$SDK_ROOT/debug.pk8" --cert "$SDK_ROOT/debug.x509.pem" \
+    --out "$OUT_APK" "$BUILD/aligned.apk"
+  "$DALVIKVM" -cp "$SDK_ROOT/apksigner-dex.jar" com.android.apksigner.ApkSignerTool verify "$OUT_APK"
+fi
+
+echo "BUILT: $OUT_APK ($(du -h "$OUT_APK" | cut -f1)) [mode=$MODE, minSdk=$MIN_SDK]"
+
+# 6. Optional install
+case "$INSTALL_MODE" in
+  adb) install_adb "$OUT_APK" "$ADB_SERIAL_ARG" ;;
+  helper) install_helper "$OUT_APK" ;;
+  auto)
+    if install_adb "$OUT_APK" "$ADB_SERIAL_ARG"; then
+      echo "INSTALLED_VIA: adb (silent)"
+    elif [ -n "$(helper_token)" ]; then
+      install_helper "$OUT_APK" && echo "INSTALLED_VIA: agy-helper (tap notification/prompt)"
+    else
+      exit 1
+    fi
+    ;;
+esac

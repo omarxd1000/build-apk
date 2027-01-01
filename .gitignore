@@ -1,0 +1,8 @@
+build/
+*.apk
+*.keystore
+*.pk8
+*.pem
+agy.token
+.env
+.DS_Store
